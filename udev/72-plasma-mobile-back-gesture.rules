@@ -1,0 +1,5 @@
+# Back gesture (plasma-mobile-back-gesture): uinput (KEY_BACK) and the touchscreen "fts" for the user at the seat
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="fts", TAG+="uaccess"
+# Haptic tick like the Pixel's vibrator HAL: table slot and strength for the group feedbackd
+SUBSYSTEM=="leds", KERNEL=="vibrator", ACTION=="add", RUN+="/bin/sh -c 'cd /sys/class/leds/vibrator && chgrp feedbackd brightness device/dig_scale device/cp_dig_scale device/cp_trigger_index && chmod g+w brightness device/dig_scale device/cp_dig_scale device/cp_trigger_index'"

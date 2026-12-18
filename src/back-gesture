@@ -1,0 +1,552 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# back-gesture - Android's back gesture for Plasma Mobile (first written for the Google Pixel 6)
+#
+# Re-implementation of Android's SystemUI back gesture (EdgeBackGestureHandler, BackPanelController,
+# BackPanel, EdgePanelParams; AOSP main) for Plasma Mobile:
+#   - The KWin plugin "backgesture-edge" (kwin-plugin/, EdgeBackGestureHandler) passes touches at the edge
+#     through to the app, cancels them there only when a swipe is recognised, and reports that swipe here.
+#   - This service runs Android's state machine (BackPanelController: GONE -> ENTRY ->
+#     ACTIVE/INACTIVE -> COMMITTED/FLUNG/CANCELLED) with Android's thresholds, draws background and
+#     arrow as an overlay (gtk4-layer-shell) with Android's springs and sends KEY_BACK (uinput) on commit.
+#   - Fallback when KWin does not accept the plugin (it only fits exactly one KWin version): the KWin
+#     script "backgesture" reserves the edge ([ScreenEdges] TouchTarget = 30 dp), so taps there never reach
+#     the app. The service then reads the finger itself from the touchscreen (evdev).
+#   - Haptics like the Pixel's vibrator HAL (cs40l25, evaluated from the stock vendor image):
+#     ACTIVE -> EFFECT_TICK (waveform 2, strength MEDIUM 0.7 x 0.5, volume from v_click),
+#     INACTIVE -> PRIMITIVE_TICK x 0.4 (waveform 9, volume from v_tick); dig_scale 0
+#     during the effect, cp_dig_scale = round(-20*log10(vol/100)*8).
+# Deliberate deviations (draft): no fling detection through a velocity tracker in detail, the arrow
+# does not follow the finger vertically (Android: heavily damped), fixed colours (Material 3 base
+# palette instead of Material You).
+import math
+import os
+import struct
+import threading
+import time
+
+import evdev
+from evdev import ecodes
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Gtk4LayerShell', '1.0')
+from gi.repository import Gio, GLib, Gtk, Gdk, Gtk4LayerShell as LS
+import cairo
+
+# --- Pixel 6 defaults ------------------------------------------------------------------------
+# Everything that belongs to the device and not to Android's gesture. Override with the environment
+# variables named in the comments (set them in a drop-in for plasma-mobile-back-gesture.service).
+SCREEN_SIZE = os.environ.get('BACK_GESTURE_SIZE', '1080x2400')	# BACK_GESTURE_SIZE=WxH: touch coordinates = panel pixels (portrait)
+WIDTH_PX, HEIGHT_PX = (int(v) for v in SCREEN_SIZE.split('x'))
+DENSITY = float(os.environ.get('BACK_GESTURE_DENSITY', '2.625'))	# BACK_GESTURE_DENSITY: Android density of the Pixel 6 (420 dpi), px per dp
+TOUCH_NAME = os.environ.get('BACK_GESTURE_TOUCH', 'fts')	# BACK_GESTURE_TOUCH: name of the evdev touchscreen (fallback path only)
+VIB = os.environ.get('BACK_GESTURE_HAPTICS', '/sys/class/leds/vibrator')	# BACK_GESTURE_HAPTICS: sysfs directory of the cs40l25 vibrator
+CAL = os.environ.get('BACK_GESTURE_HAPTICS_CAL', '/var/lib/oriole/haptics.cal')	# BACK_GESTURE_HAPTICS_CAL: copy of persist/haptics/cs40l25a.cal (v_click/v_tick)
+TICK_INDEX = int(os.environ.get('BACK_GESTURE_TICK_INDEX', '2'))	# BACK_GESTURE_TICK_INDEX: waveform of EFFECT_TICK
+TICK_BACK_INDEX = int(os.environ.get('BACK_GESTURE_TICK_BACK_INDEX', '9'))	# BACK_GESTURE_TICK_BACK_INDEX: waveform of PRIMITIVE_TICK
+CAL_DEFAULTS = {'v_click': (5, 95), 'v_tick': (5, 100)}	# values of this device (persist, 2021)
+
+# --- Android values --------------------------------------------------------------------------
+def dp(x):
+	return x * DENSITY
+EDGE = dp(30)			# config_backGestureInset (NavigationBarModeGesturalOverlay) 30 dp
+BOTTOM_FREE = dp(48)		# navigation_bar_gesture_height 48 dp
+CORNER = 110			# KWin m_cornerOffset (40 logical px) x scale; recomputed at start
+KWIN_CORNER = 40		# screenedge.cpp: m_cornerOffset(40), KWin reserves nothing there
+EDGE_SLOP = round(12 * DENSITY)	# ViewConfiguration EDGE_SLOP 12 dp (scaledEdgeSlop)
+TRIGGER = dp(16)		# navigation_edge_action_drag_threshold
+DEACTIVATE = dp(32)		# navigation_edge_action_deactivation_drag_threshold
+REACTIVATE = dp(32)		# navigation_edge_action_reactivation_drag_threshold
+PROGRESS_DISTANCE = dp(412)	# navigation_edge_action_progress_threshold, at most the screen width
+LONG_PRESS = 0.25		# gestures.back_timeout 250 ms
+MIN_ACTIVE_BEFORE_INACTIVE = 0.3	# MIN_DURATION_ACTIVE_BEFORE_INACTIVE_ANIMATION
+FINGER_OFFSET = dp(64)		# navigation_edge_finger_offset / arrow_min_y
+PANEL_W, PANEL_H = dp(105), dp(268)	# navigation_edge_panel_width/height
+ARROW_THICKNESS = dp(4)		# navigation_edge_arrow_thickness
+
+# EdgePanelParams: background w x h, corner edge/far (er/fr), arrow length x height (al/ah, half), edge margin m, scale s
+TARGETS = {
+	'entry':    dict(w=0,  h=48, er=6,  fr=6,  al=8.6, ah=5.0, m=4,  s=0.98),
+	'pre':      dict(w=51, h=46, er=16, fr=20, al=8.0, ah=5.6, m=4,  s=0.98),
+	'active':   dict(w=48, h=48, er=24, fr=24, al=6.4, ah=7.2, m=14, s=1.0),
+	'stretch':  dict(w=60, h=48, er=24, fr=24, al=5.6, ah=8.0, m=18, s=1.0),
+}
+# Springs (stiffness, damping ratio) per state and quantity
+SPRINGS = {
+	'entry':     dict(m=(800, .76), s=(120, .8), al=(600, .4), ah=(600, .4), w=(450, .65), h=(1500, .45), fr=(300, .5), er=(150, .5)),
+	'pre':       dict(m=(6000, 1), s=(120, .8), al=(100, .6), ah=(100, .6), w=(650, 1), h=(1500, .45), fr=(300, 1), er=(250, .5)),
+	'active':    dict(m=(1000, .8), s=(325, .55), al=(1500, .29), ah=(1500, .29), w=(850, .75), h=(10000, 1), er=(2600, .855), fr=(1200, .3)),
+	'committed': dict(al=(1500, .29), ah=(1500, .29), s=(5700, 1), a=(1400, 1), w=(10000, 1), h=(10000, 1), er=(10000, 1), fr=(10000, 1)),
+	'cancelled': dict(a=(450, 1), w=(450, .65)),
+}
+COLOR_BG = (0xCC / 255, 0xC2 / 255, 0xDC / 255)		# M3 secondaryFixedDim (base palette)
+COLOR_ARROW = (0x1D / 255, 0x19 / 255, 0x2B / 255)	# M3 onSecondaryFixed
+
+# --- Haptics (cs40l2x, values of the Pixel HAL) ------------------------------------------------
+
+
+def calibration():
+	values = dict(CAL_DEFAULTS)
+	try:
+		with open(CAL) as f:
+			for line in f:
+				k, _, v = line.partition(':')
+				if k.strip() in values:
+					a, b = v.split()
+					values[k.strip()] = (int(a), int(b))
+	except OSError:
+		pass
+	return values
+
+
+def f32(x):				# the HAL computes in float (32 bit)
+	return struct.unpack('<f', struct.pack('<f', x))[0]
+
+
+def round_half_away(x):			# fcvtas: commercial rounding, .5 away from zero
+	return int(math.floor(abs(x) + 0.5)) * (1 if x >= 0 else -1)
+
+
+def vol_level(intensity, span):		# Vibrator::intensityToVolLevel
+	return round_half_away(f32(intensity * (span[1] - span[0]))) + span[0]
+
+
+def amplitude_scale(vol):		# Vibrator::setEffectAmplitude (0.125 dB steps)
+	return round_half_away(f32(f32(-20 * math.log10(f32(vol / 100))) * 8))
+
+
+CAL_VALUES = calibration()
+TICK = (TICK_INDEX, amplitude_scale(vol_level(f32(f32(0.7) * f32(0.5)), CAL_VALUES['v_click'])))	# EFFECT_TICK, MEDIUM
+TICK_BACK = (TICK_BACK_INDEX, amplitude_scale(vol_level(f32(0.4), CAL_VALUES['v_tick'])))		# PRIMITIVE_TICK x 0.4
+
+
+def write_file(path, value):
+	with open(path, 'w') as f:
+		f.write(str(value))
+
+
+def vibrate(effect):
+	index, cp_scale = effect
+	try:
+		with open(f'{VIB}/device/dig_scale') as f:
+			global_old = f.read().strip()
+		write_file(f'{VIB}/device/dig_scale', 0)
+		write_file(f'{VIB}/device/cp_dig_scale', cp_scale)
+		write_file(f'{VIB}/device/cp_trigger_index', index)
+		write_file(f'{VIB}/brightness', 1)
+	except OSError as error:
+		print(f'Haptics: {error}', flush=True)
+		return
+
+	def restore():
+		try:
+			write_file(f'{VIB}/brightness', 0)
+			write_file(f'{VIB}/device/cp_trigger_index', 0)
+			write_file(f'{VIB}/device/dig_scale', global_old)
+		except OSError:
+			pass
+		return False
+	GLib.timeout_add(60, restore)
+
+
+# --- Key --------------------------------------------------------------------------------------
+key_device = evdev.UInput({ecodes.EV_KEY: [ecodes.KEY_BACK]}, name='plasma-mobile-back-gesture')
+
+
+def send_back():
+	key_device.write(ecodes.EV_KEY, ecodes.KEY_BACK, 1)
+	key_device.syn()
+	key_device.write(ecodes.EV_KEY, ecodes.KEY_BACK, 0)
+	key_device.syn()
+
+
+# --- Springs ----------------------------------------------------------------------------------
+class Spring:
+	def __init__(self, value):
+		self.x = self.target = value
+		self.v = 0.0
+		self.k, self.z = 1500.0, 1.0
+
+	def set(self, target, spring=None, immediate=False):
+		self.target = target
+		if spring:
+			self.k, self.z = spring
+		if immediate:
+			self.x, self.v = target, 0.0
+
+	def step(self, dt):
+		# damped oscillator like androidx SpringForce (mass 1), semi-implicit in substeps
+		n = max(1, int(dt / 0.002))
+		h = dt / n
+		w = math.sqrt(self.k)
+		for _ in range(n):
+			a = -self.k * (self.x - self.target) - 2 * self.z * w * self.v
+			self.v += a * h
+			self.x += self.v * h
+		if abs(self.x - self.target) < 1e-3 and abs(self.v) < 1e-2:
+			self.x, self.v = self.target, 0.0
+			return False
+		return True
+
+
+# --- Overlay ----------------------------------------------------------------------------------
+class Panel:
+	QUANTITIES = ('w', 'h', 'er', 'fr', 'al', 'ah', 'm', 's', 'a')
+
+	def __init__(self, app, left):
+		self.left = left
+		self.springs = {k: Spring(0.0) for k in self.QUANTITIES}
+		self.springs['s'].set(1.0, immediate=True)
+		self.window = Gtk.Window(application=app)
+		self.window.set_decorated(False)
+		LS.init_for_window(self.window)
+		LS.set_layer(self.window, LS.Layer.OVERLAY)
+		LS.set_namespace(self.window, 'plasma-mobile-back-gesture')
+		LS.set_keyboard_mode(self.window, LS.KeyboardMode.NONE)
+		LS.set_exclusive_zone(self.window, -1)
+		LS.set_anchor(self.window, LS.Edge.LEFT if left else LS.Edge.RIGHT, True)
+		LS.set_anchor(self.window, LS.Edge.TOP, True)
+		self.area = Gtk.DrawingArea()
+		self.area.set_draw_func(self.draw)
+		self.window.set_child(self.area)
+		css = Gtk.CssProvider()
+		css.load_from_string('window { background: transparent; }')
+		Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+							   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+		self.scale = 1.0
+		self.visible = False
+		self.last = None
+		self.gen = 0
+
+	def hide_later(self, ms):
+		gen = self.gen
+		GLib.timeout_add(ms, lambda: (self.hide() if gen == self.gen else None) or False)
+
+	def show(self, y_px, height_px):
+		mon = Gdk.Display.get_default().get_monitors().get_item(0)
+		self.scale = height_px / mon.get_geometry().height	# panel px per logical px
+		wl, hl = PANEL_W / self.scale, PANEL_H / self.scale
+		self.window.set_default_size(int(wl), int(hl))
+		self.area.set_size_request(int(wl), int(hl))
+		self.gen += 1
+		center = max(y_px - FINGER_OFFSET, FINGER_OFFSET)
+		top = min(max(center - PANEL_H / 2, 0), height_px - PANEL_H)
+		LS.set_margin(self.window, LS.Edge.TOP, int(top / self.scale))
+		if not self.visible:
+			self.window.present()
+			surface = self.window.get_surface()
+			if surface:
+				surface.set_input_region(cairo.Region())	# touches pass through
+			self.visible = True
+			self.last = None
+			self.area.add_tick_callback(self.tick)
+
+	def hide(self):
+		if self.visible:
+			self.window.set_visible(False)
+			self.visible = False
+
+	def set_targets(self, state, values=None):
+		springs = SPRINGS.get(state, SPRINGS['active'])
+		for k, w in (values or {}).items():
+			self.springs[k].set(w, springs.get(k))
+
+	def tick(self, widget, clock):
+		now = clock.get_frame_time() / 1e6
+		dt = min(now - self.last, 0.05) if self.last else 1 / 90
+		self.last = now
+		for spring in self.springs.values():
+			spring.step(dt)
+		self.area.queue_draw()
+		return self.visible
+
+	def draw(self, area, cr, width, height):
+		g = {k: s.x for k, s in self.springs.items()}
+		if g['a'] <= 0.005:
+			return
+		u = DENSITY / self.scale			# logical px per dp
+		cr.translate(0 if self.left else width, height / 2)
+		if not self.left:
+			cr.scale(-1, 1)
+		cr.scale(g['s'], g['s'])
+		b, h = max(g['w'], 0) * u, max(g['h'], 0) * u
+		x0 = g['m'] * u
+		er = min(g['er'] * u, h / 2, b / 2 if b else 0)
+		fr = min(g['fr'] * u, h / 2, b / 2 if b else 0)
+		if b > 0.5:
+			y0 = -h / 2
+			cr.new_path()
+			cr.move_to(x0 + er, y0)
+			cr.line_to(x0 + b - fr, y0)
+			cr.arc(x0 + b - fr, y0 + fr, fr, -math.pi / 2, 0)
+			cr.line_to(x0 + b, y0 + h - fr)
+			cr.arc(x0 + b - fr, y0 + h - fr, fr, 0, math.pi / 2)
+			cr.line_to(x0 + er, y0 + h)
+			cr.arc(x0 + er, y0 + h - er, er, math.pi / 2, math.pi)
+			cr.line_to(x0, y0 + er)
+			cr.arc(x0 + er, y0 + er, er, math.pi, 3 * math.pi / 2)
+			cr.close_path()
+			cr.set_source_rgba(*COLOR_BG, g['a'])
+			cr.fill()
+		# Arrow: tip towards the screen edge, centred in the background
+		al, ah = g['al'] * u, g['ah'] * u
+		mx = x0 + max(b, al) / 2 - al / 2
+		cr.set_line_width(ARROW_THICKNESS / self.scale * g['s'])
+		cr.set_line_cap(cairo.LINE_CAP_SQUARE)
+		cr.move_to(mx + al, -ah)
+		cr.line_to(mx, 0)
+		cr.line_to(mx + al, ah)
+		cr.set_source_rgba(*COLOR_ARROW, g['a'])
+		cr.stroke()
+
+
+# --- State machine (BackPanelController) ------------------------------------------------------
+class Gesture:
+	def __init__(self, app):
+		self.panels = {True: Panel(app, True), False: Panel(app, False)}
+		self.state = 'gone'
+		self.panel = None
+
+	def set_target(self, name, progress=0.0, to=None):
+		z = dict(TARGETS[name])
+		if to:
+			n = TARGETS[to]
+			z = {k: z[k] + progress * (n[k] - z[k]) for k in z}
+		springs = 'pre' if name == 'entry' and to else name
+		self.panel.set_targets(springs, z)
+
+	# Calls from the touch thread run through GLib.idle_add in the main thread.
+	# detected: the KWin plugin has already checked long press and direction.
+	def down(self, left, x, y, width=WIDTH_PX, height=HEIGHT_PX, detected=False):
+		self.left, self.detected = left, detected
+		self.height, self.progress_distance = height, min(width, PROGRESS_DISTANCE)
+		self.panel = self.panels[self.left]
+		self.x0, self.y0, self.t0 = x, y, time.monotonic()
+		self.state = 'waiting'
+		self.max_dx = 0.0
+		self.panel.springs['a'].set(0.0, immediate=True)
+
+	def moved(self, x, y):
+		if self.state in ('gone', 'off'):
+			return
+		dx = (x - self.x0) if self.left else (self.x0 - x)
+		dy = y - self.y0
+		now = time.monotonic()
+		if self.state == 'waiting':
+			if not self.detected and now - self.t0 > LONG_PRESS:
+				self.state = 'off'
+				return
+			if abs(dx) <= EDGE_SLOP:
+				return
+			if dx <= 0:
+				self.state = 'off'
+				return
+			self.state = 'entry'
+			self.t_entry = now
+			self.x_entry = dx
+			for k, w in TARGETS['entry'].items():
+				self.panel.springs[k].set(w, immediate=True)
+			self.panel.springs['a'].set(1.0, (2000, .6), immediate=True)
+			self.panel.show(self.y0, self.height)
+		tx = dx - EDGE_SLOP		# displacement since the gesture began
+		angle_ok = 2 * abs(tx) >= abs(dy)
+		if self.state == 'entry':
+			self.set_target('entry', min(max(tx / dp(16), 0), 1), 'pre')
+			if tx > TRIGGER and angle_ok:
+				self.activate(now, tx)
+		elif self.state == 'active':
+			self.max_dx = max(self.max_dx, tx)
+			progress = min(max((tx - self.x_active) / self.progress_distance, 0), 1)
+			self.set_target('active', progress, 'stretch')
+			if now - self.t_entry > MIN_ACTIVE_BEFORE_INACTIVE and (tx - self.max_dx <= -DEACTIVATE or not angle_ok):
+				self.state = 'inactive'
+				self.min_dx = tx
+				vibrate(TICK_BACK)
+				self.set_target('pre')
+		elif self.state == 'inactive':
+			self.min_dx = min(self.min_dx, tx)
+			if tx > TRIGGER and tx - self.min_dx >= REACTIVATE and angle_ok:
+				self.activate(now, tx)
+
+	def activate(self, now, tx):
+		self.state = 'active'
+		self.x_active = tx
+		self.max_dx = tx
+		vibrate(TICK)
+		self.set_target('active')
+
+	def up(self):
+		z = self.state
+		self.state = 'gone'
+		if z == 'active':
+			send_back()
+			p = self.panel
+			p.springs['s'].set(0.86, SPRINGS['committed']['s'])
+			GLib.timeout_add(80, lambda: p.springs['a'].set(0.0, SPRINGS['committed']['a']) or False)
+			p.hide_later(350)	# FAILSAFE_DELAY_MS
+		elif z in ('entry', 'inactive'):
+			self.abort_gesture()
+
+	def cancel(self):
+		if self.state in ('entry', 'active', 'inactive'):
+			self.abort_gesture()
+		self.state = 'gone'
+
+	def abort_gesture(self):
+		p = self.panel
+		p.springs['w'].set(0.0, SPRINGS['cancelled']['w'])
+		p.springs['a'].set(0.0, SPRINGS['cancelled']['a'])
+		p.hide_later(350)
+
+
+def touch_thread(gesture):
+	device = None
+	for path in evdev.list_devices():
+		d = evdev.InputDevice(path)
+		if d.name == TOUCH_NAME:
+			device = d
+			break
+	if not device:
+		print(f'Touchscreen {TOUCH_NAME} not found', flush=True)
+		return
+	slot, fingers = 0, {}
+	active = None		# slot of the gesture
+	for ev in device.read_loop():
+		if ev.type == ecodes.EV_ABS:
+			if ev.code == ecodes.ABS_MT_SLOT:
+				slot = ev.value
+			elif ev.code == ecodes.ABS_MT_TRACKING_ID:
+				if ev.value >= 0:
+					fingers[slot] = [None, None, True]
+				else:
+					fingers.pop(slot, None)
+					if slot == active:
+						active = None
+						GLib.idle_add(gesture.up)
+			elif ev.code == ecodes.ABS_MT_POSITION_X and slot in fingers:
+				fingers[slot][0] = ev.value
+			elif ev.code == ecodes.ABS_MT_POSITION_Y and slot in fingers:
+				fingers[slot][1] = ev.value
+		elif ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT:
+			for s, f in list(fingers.items()):
+				if f[0] is None or f[1] is None:
+					continue
+				if f[2]:
+					f[2] = False
+					if active is None and len(fingers) == 1 and (f[0] <= EDGE or f[0] >= WIDTH_PX - EDGE) \
+							and CORNER <= f[1] < HEIGHT_PX - max(BOTTOM_FREE, CORNER):
+						active = s
+						GLib.idle_add(gesture.down, f[0] <= EDGE, f[0], f[1])
+					elif active is not None and s != active:
+						# a second finger aborts (ACTION_POINTER_DOWN)
+						GLib.idle_add(gesture.cancel)
+						active = None
+				elif s == active:
+					GLib.idle_add(gesture.moved, f[0], f[1])
+
+
+def plugin_load(bus):
+	# KWin loads "backgesture-edge" itself at start; this only catches up (freshly installed). False: missing
+	# or does not fit the running KWin version.
+	PLUGINS = ('org.kde.KWin', '/Plugins')
+	try:
+		loaded = bus.call_sync(*PLUGINS, 'org.freedesktop.DBus.Properties', 'Get',
+				       GLib.Variant('(ss)', ('org.kde.KWin.Plugins', 'LoadedPlugins')), None,
+				       Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+		return 'backgesture-edge' in loaded or bus.call_sync(
+			*PLUGINS, 'org.kde.KWin.Plugins', 'LoadPlugin', GLib.Variant('(s)', ('backgesture-edge',)), None,
+			Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+	except GLib.Error as error:
+		print(f'KWin plugin: {error.message}', flush=True)
+		return False
+
+
+def plugin_listen(bus, gesture):
+	def message(_bus, _sender, _path, _interface, name, values):
+		if name == 'Begin':
+			gesture.down(*values.unpack(), detected=True)
+		elif name == 'Moved':
+			gesture.moved(*values.unpack())
+		elif name == 'Up':
+			gesture.up()
+		elif name == 'Cancel':
+			gesture.cancel()
+
+	bus.signal_subscribe('org.kde.KWin', 'org.oriole.BackGestureEdge', None,
+			     '/org/oriole/BackGestureEdge', None, Gio.DBusSignalFlags.NONE, message)
+	# Only with this name does the plugin intercept swipes
+	Gio.bus_own_name_on_connection(bus, 'org.oriole.BackGesture', Gio.BusNameOwnerFlags.NONE, None, None)
+
+
+def kwin_setup(plugin):
+	# KWin edge zone = Android's 30 dp at the current scale ([ScreenEdges] TouchTarget, logical px),
+	# KWin script only without the plugin, make KWin re-read its config. Returns the scale.
+	global CORNER
+	import subprocess
+	mon = Gdk.Display.get_default().get_monitors().get_item(0)
+	scale = HEIGHT_PX / mon.get_geometry().height
+	CORNER = round(KWIN_CORNER * scale)
+	target = str(round(EDGE / scale))
+	for group, key, value in (('ScreenEdges', 'TouchTarget', target),
+				  ('Plugins', 'backgestureEnabled', 'false' if plugin else 'true')):
+		subprocess.run(['kwriteconfig6', '--file', 'kwinrc', '--group', group, '--key', key, value])
+	try:
+		bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+		bus.call_sync('org.kde.KWin', '/KWin', 'org.kde.KWin', 'reconfigure', None, None,
+			      Gio.DBusCallFlags.NONE, 2000, None)
+	except GLib.Error as error:
+		print(f'KWin did not re-read its config: {error.message}', flush=True)
+	return scale, target
+
+
+def watch_keyboard():
+	# KWin also swallows plain taps in the edge zone. On Android they get through, only the swipe is
+	# intercepted. While the on-screen keyboard is open, release the edges (unload the KWin script) -
+	# otherwise fingers miss the outermost keys. The service still recognises the gesture.
+	NAME, PATH = 'backgesture', '/usr/share/kwin/scripts/backgesture/contents/code/main.js'
+	SCRIPTS = ('org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting')
+	bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+	def call(method, typ, *values):
+		return bus.call_sync(*SCRIPTS, method, GLib.Variant(typ, values) if typ else None, None,
+				     Gio.DBusCallFlags.NONE, 2000, None)
+
+	def changed(*_a):
+		try:
+			open_ = bus.call_sync('org.kde.KWin', '/VirtualKeyboard', 'org.freedesktop.DBus.Properties', 'Get',
+					      GLib.Variant('(ss)', ('org.kde.kwin.VirtualKeyboard', 'visible')), None,
+					      Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+			loaded = call('isScriptLoaded', '(s)', NAME).unpack()[0]
+			if open_ and loaded:
+				call('unloadScript', '(s)', NAME)
+			elif not open_ and not loaded:
+				call('loadScript', '(ss)', PATH, NAME)
+				call('start', None)
+		except GLib.Error as error:
+			print(f'Edge zone: {error.message}', flush=True)
+
+	bus.signal_subscribe('org.kde.KWin', 'org.kde.kwin.VirtualKeyboard', 'visibleChanged', '/VirtualKeyboard', None,
+			     Gio.DBusSignalFlags.NONE, changed)
+	changed()
+
+
+def start(app):
+	bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+	plugin = plugin_load(bus)
+	scale, target = kwin_setup(plugin)
+	gesture = Gesture(app)
+	app.hold()
+	if plugin:
+		plugin_listen(bus, gesture)
+		print('KWin plugin backgesture-edge: taps at the edge go to the app', flush=True)
+	else:
+		print(f'without KWin plugin backgesture-edge (edge zone {target} logical px, corners {CORNER} px, scale '
+		      f'{scale:.2f}): taps at the edge are lost', flush=True)
+		watch_keyboard()
+		threading.Thread(target=touch_thread, args=(gesture,), daemon=True).start()
+	print(f'ready: edge {EDGE:.0f} px, tick {TICK}, take-back {TICK_BACK}', flush=True)
+
+
+app = Gtk.Application(application_id='org.oriole.BackGesture', flags=Gio.ApplicationFlags.NON_UNIQUE)
+app.connect('activate', start)
+app.run(None)

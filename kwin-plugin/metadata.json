@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Name": "Back gesture: edge touches",
+        "Description": "Passes touches at the screen edge through and intercepts only the swipe towards the centre (like Android)",
+        "EnabledByDefault": true,
+        "License": "GPL-2.0-or-later"
+    }
+}

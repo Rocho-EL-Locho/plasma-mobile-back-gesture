@@ -1,0 +1,14 @@
+[Unit]
+Description=Back gesture like Android (edge swipe, arrow, haptics, KEY_BACK)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# only under Plasma (KWin reserves the edge); under Phosh the reservation is missing
+ExecCondition=/bin/sh -c 'case "$XDG_CURRENT_DESKTOP" in *KDE*) exit 0;; esac; exit 1'
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0
+ExecStart=/usr/lib/plasma-mobile-back-gesture/back-gesture
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

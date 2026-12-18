@@ -1,0 +1,12 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Id": "backgesture",
+        "Name": "Back gesture",
+        "Description": "Swipe from the left or right edge towards the centre = back (like Android)",
+        "EnabledByDefault": true,
+        "License": "GPL",
+        "Version": "1"
+    },
+    "X-Plasma-API": "javascript"
+}
